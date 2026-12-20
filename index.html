@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Commute">
+<meta name="theme-color" content="#0b0d0c">
+<title>Baldock Commute</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d0c; --panel:#141716; --ink:#f1efe6; --muted:#9a9e97; --rule:#2b302d; --amber:#ffb81c; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:28rem; margin:0 auto; padding:16px 14px calc(24px + env(safe-area-inset-bottom)); }
+  h1, .time { font-family:ui-monospace,"Cascadia Mono",Consolas,Menlo,monospace; font-variant-numeric:tabular-nums; }
+  h1 { font-size:1.15rem; margin:0; color:var(--amber); text-transform:uppercase; letter-spacing:.08em; }
+  h2 { font-size:.95rem; margin:0; text-transform:uppercase; letter-spacing:.05em; }
+  .muted { color:var(--muted); font-size:.8rem; }
+  .tabs { display:flex; margin:12px 0 4px; border-bottom:2px solid var(--rule); }
+  button { font:inherit; font-weight:700; background:none; color:var(--muted); border:0; padding:10px; cursor:pointer; }
+  .tabs button { flex:1; border-bottom:3px solid transparent; margin-bottom:-2px; }
+  .tabs button[aria-pressed="true"] { color:var(--ink); border-bottom-color:var(--amber); }
+  #refresh { width:100%; margin-top:6px; border:1px solid var(--amber); color:var(--amber); border-radius:4px; text-transform:uppercase; letter-spacing:.08em; }
+  .flag { color:var(--amber); font-size:.75rem; font-weight:700; text-transform:uppercase; letter-spacing:.05em; }
+  .load { margin-top:8px; padding:6px 0 0; color:var(--amber); }
+  select { font:inherit; background:var(--panel); color:var(--ink); border:1px solid var(--rule); border-radius:4px; padding:4px; }
+  .card { background:var(--panel); border-top:4px solid var(--rag); border-radius:4px; padding:12px; margin-bottom:12px; }
+  .card.best { outline:1px solid var(--amber); }
+  .top { display:flex; justify-content:space-between; gap:8px; align-items:baseline; }
+  .badge { font-size:.75rem; font-weight:700; white-space:nowrap; color:var(--rag); }
+  .badge::before { content:"● "; }
+  .arrive { display:flex; align-items:baseline; gap:8px; margin:2px 0 8px; }
+  .arrive .time { font-size:1.9rem; font-weight:700; color:var(--amber); }
+  .note { font-size:.8rem; border-left:3px solid var(--rag); padding:4px 8px; margin:6px 0; background:#ffffff0a; }
+  .note.ok { border-color:#00a166; }
+  /* line diagram: departure and arrival times either side of a bar in the line's colour */
+  .hop { display:grid; grid-template-columns:3.6rem 14px 1fr; column-gap:8px; margin-top:10px; font-size:.82rem; }
+  .hop .time { color:var(--amber); font-weight:700; }
+  .hop .times { display:flex; flex-direction:column; justify-content:space-between; }
+  .bar { position:relative; background:var(--line); width:6px; margin:6px auto; }
+  .bar::before, .bar::after { content:""; position:absolute; left:-3px; width:12px; height:12px; border-radius:50%; background:var(--panel); border:3px solid var(--line); }
+  .bar::before { top:-6px; } .bar::after { bottom:-6px; }
+  .info > div { margin:1px 0; }
+  .pill { display:inline-block; font-size:.68rem; font-weight:700; border-radius:2px; padding:1px 6px; }
+  .late { color:var(--amber); } .cancelled { color:#ff6b5e; } .ontime { color:#4cd08a; }
+  a { color:var(--amber); }
+  #error { color:#ff6b5e; font-size:.85rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Baldock ⇄ Canary Wharf</h1>
+  <div id="updated" class="muted">Loading…</div>
+  <div class="tabs">
+    <button id="tab-work" aria-pressed="false">To Canary Wharf</button>
+    <button id="tab-home" aria-pressed="false">To Baldock</button>
+  </div>
+  <p class="muted">At the first station <select id="ready"><option value="0">now</option><option value="10">in 10 min</option><option value="20">in 20 min</option><option value="30">in 30 min</option><option value="45">in 45 min</option></select></p>
+  <div id="error" role="alert"></div>
+  <div id="routes"></div>
+  <button id="refresh">Refresh</button>
+  <p class="muted">Line status and train times from TfL. Great Northern times are timetabled, not live, so check the linked board. Times marked ~ are estimates, as are ride and walking times. Always check the platform screens too.</p>
+</main>
+
+<script>
+const API = 'https://api.tfl.gov.uk';
+
+// TfL's published line colours, with dark text on the pale ones. Thameslink and Great Northern
+// aren't TfL lines, so those two approximate the operators' branding.
+const LINES = {
+  'thameslink':       { name: 'Thameslink',     colour: '#E9438D', ink: '#000' },
+  'great-northern':   { name: 'Great Northern', colour: '#00A6E2', ink: '#000' },
+  'elizabeth':        { name: 'Elizabeth',      colour: '#6950A1', ink: '#fff' },
+  'jubilee':          { name: 'Jubilee',        colour: '#A0A5A9', ink: '#000' },
+  'circle':           { name: 'Circle',         colour: '#FFD300', ink: '#000' },
+  'hammersmith-city': { name: 'H&C',            colour: '#F3A9BB', ink: '#000' },
+  'metropolitan':     { name: 'Metropolitan',   colour: '#9B0056', ink: '#fff' },
+};
+
+// Track layout, used to work out whether a "between A and B" disruption touches your part of a line.
+const TRACKS = {
+  'thameslink': [
+    ['Cambridge','Royston','Ashwell & Morden','Baldock','Letchworth','Hitchin','Stevenage','Knebworth','Welwyn North','Welwyn Garden City','Hatfield','Potters Bar','Finsbury Park','St Pancras','Farringdon','City Thameslink','Blackfriars','London Bridge','East Croydon','Gatwick Airport','Three Bridges','Brighton'],
+    ['Peterborough','Huntingdon','St Neots','Sandy','Biggleswade','Arlesey','Hitchin'],
+    ['Bedford','Luton','Luton Airport Parkway','Harpenden','St Albans','Radlett','Elstree & Borehamwood','Mill Hill Broadway','West Hampstead','Kentish Town','St Pancras'],
+    ['Blackfriars','Elephant & Castle','Herne Hill','Streatham','Wimbledon','Sutton'],
+  ],
+  'great-northern': [
+    ['Cambridge','Royston','Ashwell & Morden','Baldock','Letchworth','Hitchin','Stevenage','Knebworth','Welwyn North','Welwyn Garden City','Hatfield','Potters Bar','Finsbury Park','Kings Cross'],
+    ['Peterborough','Huntingdon','St Neots','Sandy','Biggleswade','Arlesey','Hitchin'],
+    ['Finsbury Park','Highbury & Islington','Old Street','Moorgate'],
+  ],
+  'elizabeth': [
+    ['Reading','Maidenhead','Slough','West Drayton','Hayes & Harlington','Ealing Broadway','Paddington','Bond Street','Tottenham Court Road','Farringdon','Liverpool Street','Whitechapel','Canary Wharf','Custom House','Woolwich','Abbey Wood'],
+    ['Heathrow','Hayes & Harlington'],
+    ['Whitechapel','Stratford','Ilford','Romford','Shenfield'],
+  ],
+  'jubilee': [
+    ['Stanmore','Wembley Park','Willesden Green','West Hampstead','Finchley Road','Baker Street','Bond Street','Green Park','Westminster','Waterloo','Southwark','London Bridge','Bermondsey','Canada Water','Canary Wharf','North Greenwich','Canning Town','West Ham','Stratford'],
+  ],
+};
+
+// Live departure boards. `calls` keeps only trains heading somewhere that serves your stop.
+const board = (stop, calls, line = 'thameslink') => ({ stop, calls, line });
+const match = re => d => re.test(d);
+const not = re => d => !re.test(d);
+const south = not(/Cambridge|Royston|Ashwell|Peterborough|Bedford|Luton|St Albans|Kentish|West Hampstead|Welwyn/i);
+const toBaldock = /Cambridge|Royston|Baldock/i;
+const BOARDS = {
+  'Baldock>Farringdon': board('910GBALDOCK', south),
+  'Baldock>London Bridge': board('910GBALDOCK', south),
+  'St Pancras>Farringdon': board('910GSTPXBOX', south),
+  'Farringdon>St Pancras': board('910GFRNDNLT', match(/Cambridge|Royston|Peterborough|Welwyn|Bedford|Luton|St Albans|Kentish|West Hampstead/i)),
+  'Farringdon>Baldock': board('910GFRNDNLT', match(toBaldock)),
+  'Farringdon>Letchworth': board('910GFRNDNLT', match(/Cambridge|Royston|Baldock|Letchworth/i)),
+  'Farringdon>Hitchin': board('910GFRNDNLT', match(/Cambridge|Royston|Baldock|Letchworth|Peterborough|Hitchin/i)),
+  'Farringdon>Stevenage': board('910GFRNDNLT', match(/Cambridge|Royston|Baldock|Letchworth|Peterborough|Hitchin|Stevenage/i)),
+  'London Bridge>Baldock': board('910GLNDNBDC', match(toBaldock)),
+  'Canary Wharf>Farringdon': board('910GCANWHRF', not(/Abbey Wood/i), 'elizabeth'),
+  'Farringdon>Canary Wharf': board('910GFRNDXR', match(/Abbey Wood/i), 'elizabeth'),
+};
+// Great Northern has no live board, so its times come from TfL's journey planner (timetable only).
+const STATIONS = { 'Baldock': '910GBALDOCK', 'Kings Cross': '910GKNGX', 'Letchworth': '910GLTCE', 'Hitchin': '910GHITCHIN', 'Stevenage': '910GSTEVNGE' };
+// Typical minutes on board.
+const RIDE = {
+  'Baldock>Farringdon': 47, 'Farringdon>Baldock': 47, 'Baldock>London Bridge': 57, 'London Bridge>Baldock': 57,
+  'Farringdon>Letchworth': 44, 'Farringdon>Hitchin': 39, 'Farringdon>Stevenage': 32,
+  'Farringdon>Canary Wharf': 9, 'Canary Wharf>Farringdon': 9, 'London Bridge>Canary Wharf': 9, 'Canary Wharf>London Bridge': 9,
+  'Farringdon>St Pancras': 5, 'St Pancras>Farringdon': 5,
+};
+const CHANGE = { 'Farringdon': 4, 'London Bridge': 6, 'St Pancras': 8, 'Kings Cross': 8 };   // minutes to reach the next platform
+const WAIT = { elizabeth: 4, jubilee: 3, circle: 5, 'hammersmith-city': 5, metropolitan: 5 };   // frequent lines with no listed train
+const rtt = (from, to) => ({ label: `Live ${from} → ${to} trains`, url: `https://www.realtimetrains.co.uk/search/detailed/gb-nr:${from}/to/gb-nr:${to}` });
+
+const leg = (line, from, to) => ({ line, from, to });
+const anyOf = (...legs) => ({ any: legs });   // use whichever of these is running best
+const tl = (from, to) => leg('thameslink', from, to);
+const gn = (from, to) => leg('great-northern', from, to);
+const eliz = (from, to) => leg('elizabeth', from, to);
+const across = (from, to) => anyOf(...['thameslink', 'circle', 'hammersmith-city', 'metropolitan'].map(line => leg(line, from, to)));
+
+// Great Northern from the home side of Farringdon means getting to King's Cross first.
+const fromKingsX = to => ({ ...gn('Kings Cross', to), via: across('Farringdon', 'St Pancras') });
+
+const home = { mins: 15, how: 'walk' };   // Baldock station to your door
+
+// Listed in order of preference. `lastResort` routes only rise to the top when the others are badly hit.
+const ROUTES = {
+  work: [
+    { name: 'Usual: via Farringdon', legs: [tl('Baldock', 'Farringdon'), eliz('Farringdon', 'Canary Wharf')] },
+    { name: 'Via London Bridge', legs: [tl('Baldock', 'London Bridge'), leg('jubilee', 'London Bridge', 'Canary Wharf')] },
+    { name: 'Via King’s Cross', legs: [gn('Baldock', 'Kings Cross'), across('St Pancras', 'Farringdon'), eliz('Farringdon', 'Canary Wharf')], tip: 'Walk from King’s Cross to St Pancras, then Thameslink to Farringdon, then Elizabeth line to Canary Wharf.', link: rtt('BDK', 'KGX') },
+  ],
+  home: [
+    { name: 'Usual: via Farringdon', after: home, legs: [eliz('Canary Wharf', 'Farringdon'), tl('Farringdon', 'Baldock')] },
+    { name: 'Via London Bridge', after: home, legs: [leg('jubilee', 'Canary Wharf', 'London Bridge'), tl('London Bridge', 'Baldock')] },
+    { name: 'Via King’s Cross', after: home, legs: [eliz('Canary Wharf', 'Farringdon'), across('Farringdon', 'St Pancras'), gn('Kings Cross', 'Baldock')], tip: 'Elizabeth line to Farringdon, Thameslink to St Pancras, then walk to King’s Cross.', link: rtt('KGX', 'BDK') },
+    { name: 'Letchworth, then walk', lastResort: true, after: { mins: 45, how: 'walk' }, legs: [eliz('Canary Wharf', 'Farringdon'), anyOf(tl('Farringdon', 'Letchworth'), fromKingsX('Letchworth'))], tip: 'Thameslink from Farringdon, or Great Northern from King’s Cross. Walk home from Letchworth.', link: rtt('KGX', 'LET') },
+    { name: 'Hitchin, then taxi', lastResort: true, after: { mins: 10, how: 'taxi' }, legs: [eliz('Canary Wharf', 'Farringdon'), anyOf(tl('Farringdon', 'Hitchin'), fromKingsX('Hitchin'))], tip: 'Thameslink from Farringdon, or Great Northern from King’s Cross. Taxi home from Hitchin.', link: rtt('KGX', 'HIT') },
+    { name: 'Stevenage, then taxi', lastResort: true, after: { mins: 10, how: 'taxi' }, legs: [eliz('Canary Wharf', 'Farringdon'), anyOf(tl('Farringdon', 'Stevenage'), fromKingsX('Stevenage'))], tip: 'Thameslink from Farringdon, or Great Northern from King’s Cross. Taxi home from Stevenage.', link: rtt('KGX', 'SVG') },
+  ],
+};
+
+const RAG = [
+  { label: 'Good', colour: '#4cd08a' },
+  { label: 'Minor problems', colour: '#ffb81c' },
+  { label: 'Bad', colour: '#ff6b5e' },
+  { label: 'Unknown', colour: '#9ca3af' },
+];
+const SEVERITY_GOOD = [10, 12, 13, 18, 19];
+const SEVERITY_MINOR = [0, 7, 9, 14, 15, 17];
+const rag = s => SEVERITY_GOOD.includes(s) ? 0 : SEVERITY_MINOR.includes(s) ? 1 : 2;
+
+const norm = s => s.toLowerCase().replace(/[’'.]/g, '').replace(/&/g, 'and')
+  .replace(/\b(london )?(st pancras)( international)?\b/, 'st pancras')
+  .replace(/^london (blackfriars|kings cross|paddington|liverpool street)/, '$1')
+  .replace(/ (rail |underground )?station$/, '')
+  .replace(/^letchworth garden city$/, 'letchworth')
+  .replace(/^heathrow.*/, 'heathrow')
+  .replace(/\s+/g, ' ').trim();
+
+const GRAPHS = {};
+for (const [line, tracks] of Object.entries(TRACKS)) {
+  const g = GRAPHS[line] = new Map();
+  for (const track of tracks) {
+    const names = track.map(norm);
+    names.forEach(n => g.has(n) || g.set(n, new Set()));
+    for (let i = 1; i < names.length; i++) { g.get(names[i]).add(names[i - 1]); g.get(names[i - 1]).add(names[i]); }
+  }
+}
+
+function path(graph, a, b) {
+  if (!graph.has(a) || !graph.has(b)) return null;
+  const prev = new Map([[a, null]]);
+  for (const node of prev.keys()) {          // Maps iterate entries added during the loop: a simple BFS
+    for (const next of graph.get(node)) if (!prev.has(next)) prev.set(next, node);
+  }
+  const out = [];
+  for (let n = b; n !== null; n = prev.get(n)) out.push(n);
+  return out;
+}
+
+// False only when every disrupted section named is clearly away from your leg. Any doubt means affected.
+function affects(reason, { line, from, to }) {
+  const graph = GRAPHS[line];
+  if (!graph || !from || !reason) return true;
+  if (/rest of|remainder|entire|whole|other (parts|sections)|across the|elsewhere/i.test(reason)) return true;
+  const sections = [...reason.matchAll(/between\s+(.+?)\s+and\s+(.+?)(?=\s+(?:due|while|because|following|after|on|until|from|in|whilst)\b|[.,;:]|$)/gi)];
+  if (!sections.length || sections.length !== (reason.match(/\bbetween\b/gi) || []).length) return true;
+  const mine = new Set(path(graph, norm(from), norm(to)));
+  return sections.some(([, a, b]) => {
+    const hit = path(graph, norm(a), norm(b));
+    return !hit || hit.some(n => mine.has(n));
+  });
+}
+
+function legStatus(l, statuses) {
+  const all = statuses[l.line];
+  if (!all) return { line: l.line, level: 3, notes: [], skipped: [] };
+  const out = { line: l.line, level: 0, notes: [], skipped: [] };
+  for (const s of all) {
+    const level = rag(s.statusSeverity);
+    if (!level) continue;
+    const text = /^\s*https?:\S+\s*$/.test(s.reason) ? `${s.statusSeverityDescription}: ${s.reason.trim()}` : s.reason || s.statusSeverityDescription;
+    if (affects(s.reason, l)) { out.level = Math.max(out.level, level); out.notes.push(text); }
+    else out.skipped.push(text);
+  }
+  return out;
+}
+
+// Unknown (no data) ranks between minor problems and bad.
+const weight = level => [0, 1, 2, 1.5][level];
+const worst = list => list.reduce((a, b) => weight(b.level) > weight(a.level) ? b : a);
+const best = list => list.reduce((a, b) => weight(b.level) < weight(a.level) ? b : a);
+
+function departures(raw, calls, now = Date.now()) {
+  return raw
+    .filter(d => calls(d.destinationName || ''))
+    .map(d => {
+      const due = Date.parse(d.scheduledTimeOfDeparture);
+      const expected = Date.parse(d.estimatedTimeOfDeparture);
+      const cancelled = /cancel|notstopping/i.test(d.departureStatus);
+      const delay = Number.isNaN(expected) ? null : Math.round((expected - due) / 60000);
+      const late = !cancelled && (delay === null ? d.departureStatus === 'Delayed' : delay >= 5);
+      return { due, at: Number.isNaN(expected) ? due : expected, to: d.destinationName.replace(/ Rail Station$/, ''), platform: d.platformName, cancelled, late, delay };
+    })
+    .filter(d => d.at >= now - 60000)
+    .sort((a, b) => a.at - b.at);
+}
+
+function boardLevel(trains) {
+  const next = trains.slice(0, 3);
+  if (!next.length) return 0;
+  if (next.every(t => t.cancelled)) return 2;
+  return next.filter(t => t.cancelled || t.late).length >= 2 ? 1 : 0;
+}
+
+const mins = m => m * 60000;
+
+// Chain the legs: each one takes the first train you can reach after getting off the last.
+function plan(legs, boards, start) {
+  let t = start;
+  return legs.map(({ line }, i) => {
+    const { from, to } = legs[i];
+    const key = `${from}>${to}`;
+    const hop = { line, from, to };
+    if (t === null) return { ...hop, blocked: true };  // an earlier leg has no time, so neither does this one
+    if (i) t += mins(CHANGE[from] ?? 4);
+    const b = BOARDS[key];
+    let trains = [];
+    if (line === 'great-northern') trains = (boards[`gn|${key}`] || []).filter(x => x.at >= t).sort((a, b) => a.at - b.at);
+    else if (b && b.line === line) trains = departures(boards[`${b.stop}|${line}`] || [], b.calls, t).filter(x => x.at >= t);
+    const running = trains.filter(x => !x.cancelled && x.at <= t + mins(90));   // a longer wait isn't a connection
+    const train = running[0];
+    if (train) {
+      Object.assign(hop, { train, dep: train.at, arr: train.arrive ?? train.at + mins(RIDE[key]), next: running[1]?.at,
+        cancelled: trains.filter(x => x.cancelled && x.at < train.at).map(x => x.due), trains });
+    } else if (WAIT[line]) {
+      Object.assign(hop, { estimated: true, dep: t + mins(WAIT[line]), arr: t + mins(WAIT[line] + RIDE[key]) });
+    } else Object.assign(hop, { trains, later: trains.find(x => !x.cancelled)?.at });   // too far off to connect, but worth showing
+    t = hop.arr ?? null;
+    return hop;
+  });
+}
+
+// One way of doing a route: pick the best line for each leg, then chain the trains.
+function attempt(route, specs, statuses, boards, start) {
+  // Adds any leg needed to get to where the chosen option starts.
+  const resolve = spec => {
+    if (!spec.any) {
+      const legs = [{ ...legStatus(spec, statuses), from: spec.from, to: spec.to }];
+      return spec.via ? [...resolve(spec.via), ...legs] : legs;
+    }
+    const picked = best(spec.any.map(option => ({ option, level: legStatus(option, statuses).level }))).option;
+    return resolve(picked);
+  };
+  const legs = specs.flatMap(resolve);
+  const hops = plan(legs, boards, start);
+  let level = worst(legs).level;
+  const trainLevel = Math.max(0, ...hops.filter(h => h.line === 'thameslink' && h.trains).map(h => boardLevel(h.trains)));
+  if (trainLevel > (level === 3 ? 0 : level)) level = trainLevel;
+  const last = hops[hops.length - 1].arr;
+  const arrive = last ? last + mins(route.after?.mins ?? 0) : null;
+  return { route, legs, hops, level, trainLevel, arrive };
+}
+
+// Last resorts can go direct or via King's Cross: take whichever gets there first, avoiding a badly disrupted one.
+function quickest(route, statuses, boards, start) {
+  const i = route.legs.findIndex(l => l.any);
+  const tries = route.legs[i].any.map(option => attempt(route, route.legs.with(i, option), statuses, boards, start));
+  const rank = r => [r.level === 2 ? 1 : 0, r.arrive ?? Number.MAX_SAFE_INTEGER];
+  const chosen = [...tries].sort((a, b) => rank(a)[0] - rank(b)[0] || rank(a)[1] - rank(b)[1])[0];
+  // The first option is the direct Thameslink train.
+  chosen.avoidingThameslink = chosen !== tries[0] && tries[0].level > 0 && tries[0].level < 3;
+  return chosen;
+}
+
+const SOON = 45;   // minutes: a train to Baldock leaving within this hides the last resorts
+
+const TAXI_WORTH = 60;   // minutes a taxi has to save
+
+function evaluate(direction, statuses, boards, start = Date.now()) {
+  const results = ROUTES[direction].map((route, order) => {
+    const result = route.lastResort ? quickest(route, statuses, boards, start) : attempt(route, route.legs, statuses, boards, start);
+    return { ...result, score: weight(result.level) * 10 + order + (route.lastResort ? 10 : 0) };
+  }).sort((a, b) => a.score - b.score);
+
+  if (direction !== 'home') return results;
+  // Going home, order by when you'd get in. Badly disrupted routes and unknown times go last.
+  const rank = r => r.arrive === null ? 2 : r.level === 2 ? 1 : 0;
+  // A taxi only ranks above a free way home if it gets you in more than TAXI_WORTH minutes earlier.
+  const paid = r => r.route.after.how === 'taxi';
+  const eta = r => r.arrive === null ? 0 : r.arrive + (paid(r) ? mins(TAXI_WORTH) : 0);
+  results.sort((a, b) => rank(a) - rank(b) || eta(a) - eta(b) || paid(a) - paid(b) || a.score - b.score);
+  const soon = results
+    .filter(r => !r.route.lastResort && r.level !== 2)
+    .map(r => r.hops[r.hops.length - 1])
+    .filter(h => h.to === 'Baldock' && h.train && h.dep <= start + mins(SOON))
+    .map(h => h.dep);
+  if (soon.length) {
+    const shown = results.filter(r => !r.route.lastResort);
+    shown.hiddenFor = Math.min(...soon);
+    return shown;
+  }
+  // If the quickest way costs a taxi, put the quickest way without one straight after it.
+  if (results.length && paid(results[0])) {
+    const i = results.findIndex(r => !paid(r) && r.arrive !== null && r.level !== 2);
+    if (i > 0) results.splice(1, 0, { ...results.splice(i, 1)[0], noTaxi: true });
+  }
+  return results;
+}
+
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// Escape first, then turn any web address into a short link.
+const linked = s => esc(s).replace(/https?:\/\/\S+/g, url => `<a href="${url}" target="_blank" rel="noopener">details ↗</a>`);
+const time = ms => new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/London' });
+const pill = id => `<span class="pill" style="background:${LINES[id].colour};color:${LINES[id].ink}">${LINES[id].name}</span>`;
+
+const station = name => name.replace('Kings', 'King’s');
+
+function hopRow(h) {
+  const t = h.train;
+  const via = h.blocked ? 'depends on the leg before' : h.later ? `no train soon, next is ${time(h.later)}` : h.line === 'great-northern' ? (t ? 'timetable' : 'no time available, check the board') : t ? `to ${esc(t.to)}${t.platform ? ', ' + esc(t.platform.replace('Platform ', 'plat ')) : ''}` : h.estimated ? 'frequent service' : 'no train listed yet';
+  const state = !t || h.line === 'great-northern' ? ''
+    : t.delay >= 1 ? `<span class="${t.late ? 'late' : ''}">${t.delay} min late</span>`
+    : t.late ? '<span class="late">Delayed</span>' : t.delay === 0 ? '<span class="ontime">On time</span>' : '';
+  const extra = [
+    state,
+    ...(h.cancelled || []).map(c => `<span class="cancelled">${time(c)} cancelled</span>`),
+    h.next ? `next ${time(h.next)}` : '',
+  ].filter(Boolean).join(' · ');
+  const dep = h.dep ? (h.estimated ? '~' : '') + time(h.dep) : '––:––';
+  const arr = h.arr ? (h.estimated || !t?.arrive ? '~' : '') + time(h.arr) : '––:––';
+  return `<div class="hop" style="--line:${LINES[h.line].colour}">
+    <div class="times time"><span>${dep}</span><span>${arr}</span></div>
+    <div class="bar"></div>
+    <div class="info"><div><b>${station(h.from)}</b></div><div>${pill(h.line)} <span class="muted">${via}</span></div>${extra ? `<div class="muted">${extra}</div>` : ''}<div><b>${station(h.to)}</b></div></div>
+  </div>`;
+}
+
+function card({ route, legs, hops, level, trainLevel, arrive, avoidingThameslink, noTaxi }, i) {
+  const notes = [...new Set(legs.flatMap(l => l.notes.map(n => `<div class="note"><b>${LINES[l.line].name}:</b> ${linked(n)}</div>`)))];
+  const skipped = [...new Set(legs.flatMap(l => l.skipped.map(n => `<div class="note ok">Not on your section: ${linked(n)}</div>`)))];
+  if (avoidingThameslink) notes.push('<div class="note">Thameslink is disrupted here, so take Great Northern: get to St Pancras, then walk to King’s Cross.</div>');
+  if (trainLevel) notes.push('<div class="note">The next trains are delayed or cancelled.</div>');
+  const last = hops[hops.length - 1];
+  const end = route.after ? 'home' : 'at Canary Wharf';
+  const trainIn = route.after && arrive ? `<div class="muted">Train gets in ~${time(last.arr)} at ${station(last.to)}, then ${route.after.mins} min ${route.after.how}</div>` : '';
+  return `<article class="card${i ? '' : ' best'}" style="--rag:${RAG[level].colour}">
+    ${noTaxi ? '<div class="flag">Quickest without a taxi</div>' : ''}
+    <div class="top"><h2>${route.name}</h2><span class="badge">${RAG[level].label}</span></div>
+    <div class="arrive">${arrive ? `<span class="time">~${time(arrive)}</span><span class="muted">${end}</span>` : '<span class="muted">Arrival time unknown</span>'}</div>
+    ${trainIn}
+    ${route.tip ? `<div class="muted">${route.tip}</div>` : ''}
+    ${notes.join('')}${skipped.join('')}${hops.map(hopRow).join('')}
+    ${route.link ? `<div class="muted" style="margin-top:8px"><a href="${route.link.url}" target="_blank" rel="noopener">${route.link.label} ↗</a></div>` : ''}
+  </article>`;
+}
+
+// A route whose times haven't been fetched: line status only.
+function stub({ route, legs, level }) {
+  const notes = [...new Set(legs.flatMap(l => l.notes.map(n => `<div class="note"><b>${LINES[l.line].name}:</b> ${linked(n)}</div>`)))];
+  return `<article class="card" style="--rag:${RAG[level].colour}">
+    <div class="top"><h2>${route.name}</h2><span class="badge">${RAG[level].label}</span></div>
+    <div>${[...new Set(legs.map(l => l.line))].map(pill).join(' ')}</div>
+    ${notes.join('')}
+    <button class="load" data-route="${route.name}">Show times</button>
+  </article>`;
+}
+
+// The data a route needs: a live board or a timetable for each leg it might use.
+function needs(route) {
+  const all = spec => spec.any ? spec.any.flatMap(all) : [spec, ...(spec.via ? all(spec.via) : [])];
+  return [...new Set(route.legs.flatMap(all).flatMap(({ line, from, to }) => {
+    const key = `${from}>${to}`;
+    if (line === 'great-northern') return [`gn|${key}`];
+    return BOARDS[key]?.line === line ? [`${BOARDS[key].stop}|${line}`] : [];
+  }))];
+}
+
+// Good enough to stop looking: running well, gets you there, and (going home) soon.
+const isGood = (r, start) => {
+  const hop = r.hops[r.hops.length - 1];
+  return r.level === 0 && r.arrive !== null && (hop.to !== 'Baldock' || hop.dep <= start + mins(SOON));
+};
+
+const wantedRoutes = new Set();   // routes you've asked to see times for
+let direction = new Date().getHours() < 12 ? 'work' : 'home';
+let data = null;
+
+function render() {
+  for (const d of ['work', 'home']) document.getElementById(`tab-${d}`).setAttribute('aria-pressed', d === direction);
+  if (!data) return;
+  const results = evaluate(direction, data.statuses, data.boards, Date.now() + mins(Number(document.getElementById('ready').value) || 0));
+  const hidden = results.hiddenFor ? `<p class="muted">Letchworth, Hitchin and Stevenage are hidden: there’s a ${time(results.hiddenFor)} train to Baldock.</p>` : '';
+  document.getElementById('routes').innerHTML = results.map((r, i) => needs(r.route).every(k => k in data.boards) ? card(r, i) : stub(r)).join('') + hidden;
+}
+
+let limited = false;
+async function getJson(url) {
+  const res = await fetch(API + url, { signal: AbortSignal.timeout(15000), cache: 'no-store' });
+  if (res.status === 429) limited = true;
+  if (!res.ok) throw new Error(`TfL returned ${res.status}`);
+  return res.json();
+}
+
+// The planner speaks London wall-clock time.
+const london = ms => Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', hourCycle: 'h23',
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(ms).map(p => [p.type, p.value]));
+function fromLondon(text) {
+  const guess = Date.parse(text + 'Z');
+  const p = london(guess);
+  return guess - (Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - Math.floor(guess / 60000) * 60000);
+}
+
+// Keep journeys that really use King's Cross (the planner also offers Thameslink from St Pancras).
+function planned(journeys, key) {
+  const [from, to] = key.split('>');
+  return journeys.filter(j => {
+    const first = j.legs[0], last = j.legs[j.legs.length - 1];
+    return from === 'Kings Cross' ? first.departurePoint.naptanId === STATIONS[from] : last.arrivalPoint.naptanId === STATIONS[to];
+  }).map(j => {
+    const at = fromLondon(j.legs[0].departureTime);
+    return { at, due: at, arrive: fromLondon(j.legs[j.legs.length - 1].arrivalTime), cancelled: false, late: false };
+  });
+}
+
+// Timetables rarely change, so keep each one for five minutes. TfL limits requests per minute.
+const timetabled = {};
+async function getTimetable(key, ready) {
+  const cached = timetabled[`${key}|${ready}`];
+  if (cached && Date.now() - cached.at < mins(5)) return cached.trains;
+  const [from, to] = key.split('>');
+  // Going home you reach King's Cross about half an hour after leaving Canary Wharf.
+  const p = london(Date.now() + mins(ready + (from === 'Kings Cross' ? 25 : 0)));
+  const r = await getJson(`/Journey/JourneyResults/${STATIONS[from]}/to/${STATIONS[to]}?mode=national-rail&date=${p.year}${p.month}${p.day}&time=${p.hour}${p.minute}`);
+  const trains = planned(r.journeys || [], key);
+  timetabled[`${key}|${ready}`] = { at: Date.now(), trains };
+  return trains;
+}
+
+// `need` is "gn|From>To" for a timetable, otherwise "stop|line" for a live board.
+function fetchNeed(need, ready) {
+  const [first, second] = need.split('|');
+  return first === 'gn' ? getTimetable(second, ready) : getJson(`/StopPoint/${first}/ArrivalDepartures?lineIds=${second}`);
+}
+
+let loading = false, again = false;
+async function refresh() {
+  if (loading) { again = true; return; }
+  loading = true;
+  limited = false;
+  let failed = 0;
+  const going = direction;
+  const ready = Number(document.getElementById('ready').value) || 0;
+  const statuses = { ...data?.statuses }, boards = {};
+  await getJson(`/Line/${Object.keys(LINES).join(',')}/Status`)
+    .then(lines => lines.forEach(l => statuses[l.id] = l.lineStatuses))
+    .catch(() => failed++);
+
+  // Try routes best line status first, then your preference, and stop at the first good one.
+  const start = Date.now() + mins(ready);
+  const tried = new Set();
+  const load = route => Promise.all(needs(route).filter(n => !tried.has(n)).map(n => {
+    tried.add(n);
+    return fetchNeed(n, ready)
+      .then(result => boards[n] = result)
+      .catch(() => { failed++; if (data?.boards[n]) boards[n] = data.boards[n]; });   // keep the last good answer
+  }));
+  const order = evaluate(going, statuses, {}, start).map(r => r.route);
+  if (going === 'home') {
+    // Comparing arrival times needs every main route; the last resorts only if nothing reaches Baldock soon.
+    await Promise.all(order.filter(r => !r.lastResort).map(load));
+    if (!limited && !evaluate(going, statuses, boards, start).hiddenFor) await Promise.all(order.filter(r => r.lastResort).map(load));
+  } else for (const route of order) {
+    await load(route);
+    if (limited) break;
+    const result = evaluate(going, statuses, boards, start).find(r => r.route === route);
+    if (result && isGood(result, start)) break;
+  }
+  for (const route of order) if (wantedRoutes.has(route.name) && !limited) await load(route);
+
+  data = { statuses, boards };
+  document.getElementById('error').textContent = limited ? 'TfL is limiting requests. Wait a minute, then Refresh.' : failed ? 'Some live data could not be loaded. Try Refresh.' : '';
+  document.getElementById('updated').textContent = `Updated ${time(Date.now())}`;
+  loading = false;
+  render();
+  if (again) { again = false; refresh(); }
+}
+
+document.getElementById('routes').onclick = e => {
+  const name = e.target.dataset.route;
+  if (!name) return;
+  wantedRoutes.add(name);
+  e.target.textContent = 'Loading…';
+  refresh();
+};
+for (const d of ['work', 'home']) document.getElementById(`tab-${d}`).onclick = () => { direction = d; render(); refresh(); };
+document.getElementById('refresh').onclick = refresh;
+document.getElementById('ready').onchange = () => { render(); refresh(); };
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+setInterval(() => { if (!document.hidden) refresh(); }, 60000);
+render();
+refresh();
+</script>
+</body>
+</html>
